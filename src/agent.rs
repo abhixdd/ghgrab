@@ -332,7 +332,15 @@ async fn load_tree(
 
     match tree_result {
         Ok(tree_response) => {
-            let items = map_tree_to_items(tree_response, &gh_url);
+            let mut items = map_tree_to_items(tree_response, &gh_url);
+            client
+                .resolve_lfs_from_attributes(
+                    &mut items,
+                    &gh_url.owner,
+                    &gh_url.repo,
+                    &gh_url.branch,
+                )
+                .await;
 
             if gh_url.path.is_empty() {
                 Ok((gh_url, items, false))
@@ -346,7 +354,15 @@ async fn load_tree(
             }
         }
         Err(_) => {
-            let items = client.fetch_contents(&gh_url.api_url()).await?;
+            let mut items = client.fetch_contents(&gh_url.api_url()).await?;
+            client
+                .resolve_lfs_from_attributes(
+                    &mut items,
+                    &gh_url.owner,
+                    &gh_url.repo,
+                    &gh_url.branch,
+                )
+                .await;
             Ok((gh_url, items, true))
         }
     }
