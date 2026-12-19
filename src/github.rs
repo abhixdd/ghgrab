@@ -304,7 +304,7 @@ impl RepoItem {
     }
 
     pub fn is_lfs(&self) -> bool {
-        self.lfs_oid.is_some()
+        self.lfs_oid.is_some() || self.lfs_download_url.is_some()
     }
 
     pub fn actual_size(&self) -> Option<u64> {
@@ -1018,36 +1018,349 @@ impl GitHubClient {
         let repo = repo.to_string();
         let branch = branch.to_string();
 
-        let resolved: Vec<Option<(usize, String, u64, String)>> = futures::stream::iter(candidates)
+        let resolved: Vec<Option<LfsProbe>> = futures::stream::iter(candidates)
             .map(|(index, download_url, path)| {
                 let owner = owner.clone();
                 let repo = repo.clone();
                 let branch = branch.clone();
                 async move {
                     let content = self.fetch_raw_content(&download_url).await.ok()?;
-                    let pointer = LfsPointer::parse(&content)?;
+                    let Some(pointer) = LfsPointer::parse(&content) else {
+                        return Some(LfsProbe {
+                            index,
+                            resolved: None,
+                        });
+                    };
                     let lfs_url = match self
                         .get_lfs_download_url(&owner, &repo, &pointer.oid, pointer.size)
                         .await
                     {
                         Ok(url) => url,
-                        Err(_) => format!(
-                            "https://media.githubusercontent.com/media/{}/{}/{}/{}",
-                            owner, repo, branch, path
-                        ),
+                        Err(_) => github_lfs_media_url(&owner, &repo, &branch, &path),
                     };
-                    Some((index, pointer.oid, pointer.size, lfs_url))
+                    Some(LfsProbe {
+                        index,
+                        resolved: Some((pointer.oid, pointer.size, lfs_url)),
+                    })
                 }
             })
             .buffer_unordered(8)
             .collect()
             .await;
 
-        for (index, oid, size, lfs_url) in resolved.into_iter().flatten() {
-            items[index].lfs_oid = Some(oid);
-            items[index].lfs_size = Some(size);
-            items[index].lfs_download_url = Some(lfs_url);
+        for probe in resolved.into_iter().flatten() {
+            match probe.resolved {
+                Some((oid, size, lfs_url)) => {
+                    items[probe.index].lfs_oid = Some(oid);
+                    items[probe.index].lfs_size = Some(size);
+                    items[probe.index].lfs_download_url = Some(lfs_url);
+                }
+                None => {
+                    items[probe.index].lfs_oid = None;
+                    items[probe.index].lfs_size = None;
+                    items[probe.index].lfs_download_url = None;
+                }
+            }
         }
+    }
+
+    pub async fn resolve_lfs_from_attributes(
+        &self,
+        items: &mut [RepoItem],
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) {
+        if !self.platform.is_github() {
+            return;
+        }
+
+        let attribute_files: Vec<(String, String)> = items
+            .iter()
+            .filter_map(|item| {
+                if !item.is_file() {
+                    return None;
+                }
+                Some((gitattributes_dir(&item.path)?, item.download_url.clone()?))
+            })
+            .collect();
+        if attribute_files.is_empty() {
+            return;
+        }
+
+        let fetched: Vec<Option<(String, String)>> = futures::stream::iter(attribute_files)
+            .map(|(dir, url)| async move {
+                self.fetch_raw_content(&url)
+                    .await
+                    .ok()
+                    .map(|content| (dir, content))
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
+
+        let rule_sets: Vec<(String, Vec<LfsAttributeRule>)> = fetched
+            .into_iter()
+            .flatten()
+            .filter_map(|(dir, content)| {
+                let rules = parse_lfs_attribute_rules(&content);
+                (!rules.is_empty()).then_some((dir, rules))
+            })
+            .collect();
+        if rule_sets.is_empty() {
+            return;
+        }
+
+        apply_lfs_attribute_rules(items, &rule_sets, owner, repo, branch);
+    }
+}
+
+struct LfsProbe {
+    index: usize,
+    resolved: Option<(String, u64, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct LfsAttributeRule {
+    pattern: String,
+    is_lfs: bool,
+}
+
+fn github_lfs_media_url(owner: &str, repo: &str, branch: &str, path: &str) -> String {
+    format!(
+        "https://media.githubusercontent.com/media/{}/{}/{}/{}",
+        owner, repo, branch, path
+    )
+}
+
+fn gitattributes_dir(path: &str) -> Option<String> {
+    if path == ".gitattributes" {
+        Some(String::new())
+    } else {
+        path.strip_suffix("/.gitattributes").map(str::to_string)
+    }
+}
+
+fn parse_lfs_attribute_rules(content: &str) -> Vec<LfsAttributeRule> {
+    let mut rules = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let tokens = split_attribute_tokens(line);
+        if tokens.len() < 2 {
+            continue;
+        }
+        let pattern = &tokens[0];
+        if pattern.starts_with("[attr]") || pattern.starts_with('!') || pattern.ends_with('/') {
+            continue;
+        }
+        let mut filter_value = None;
+        for token in &tokens[1..] {
+            if token == "-filter" || token == "!filter" {
+                filter_value = Some(false);
+            } else if let Some(value) = token.strip_prefix("filter=") {
+                filter_value = Some(value == "lfs");
+            }
+        }
+        if let Some(is_lfs) = filter_value {
+            rules.push(LfsAttributeRule {
+                pattern: pattern.clone(),
+                is_lfs,
+            });
+        }
+    }
+    rules
+}
+
+fn split_attribute_tokens(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut has_token = false;
+
+    for ch in line.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            has_token = true;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            in_quotes = !in_quotes;
+            has_token = true;
+        } else if ch.is_whitespace() && !in_quotes {
+            if has_token {
+                tokens.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+        } else {
+            current.push(ch);
+            has_token = true;
+        }
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn apply_lfs_attribute_rules(
+    items: &mut [RepoItem],
+    rule_sets: &[(String, Vec<LfsAttributeRule>)],
+    owner: &str,
+    repo: &str,
+    branch: &str,
+) {
+    let mut ordered: Vec<&(String, Vec<LfsAttributeRule>)> = rule_sets.iter().collect();
+    ordered.sort_by(|(a, _), (b, _)| {
+        attribute_dir_depth(a)
+            .cmp(&attribute_dir_depth(b))
+            .then_with(|| a.cmp(b))
+    });
+
+    for item in items.iter_mut() {
+        if !item.is_file()
+            || item.lfs_oid.is_some()
+            || item.lfs_download_url.is_some()
+            || item.size.is_none_or(|size| size >= 1024)
+        {
+            continue;
+        }
+
+        let mut is_lfs = false;
+        for (dir, rules) in &ordered {
+            let Some(relative) = relative_to_attributes_dir(&item.path, dir) else {
+                continue;
+            };
+            for rule in rules {
+                if match_attributes_pattern(&rule.pattern, relative) {
+                    is_lfs = rule.is_lfs;
+                }
+            }
+        }
+
+        if is_lfs {
+            item.lfs_download_url = Some(github_lfs_media_url(owner, repo, branch, &item.path));
+        }
+    }
+}
+
+fn attribute_dir_depth(dir: &str) -> usize {
+    if dir.is_empty() {
+        0
+    } else {
+        dir.matches('/').count() + 1
+    }
+}
+
+fn relative_to_attributes_dir<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+    if dir.is_empty() {
+        Some(path)
+    } else {
+        path.strip_prefix(dir)?.strip_prefix('/')
+    }
+}
+
+fn match_attributes_pattern(pattern: &str, relative_path: &str) -> bool {
+    if let Some(anchored) = pattern.strip_prefix('/') {
+        return glob_match(anchored, relative_path);
+    }
+    if pattern.contains('/') {
+        return glob_match(pattern, relative_path);
+    }
+    let file_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
+    glob_match(pattern, file_name)
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    glob_match_chars(&pattern, &text)
+}
+
+fn glob_match_chars(pattern: &[char], text: &[char]) -> bool {
+    if pattern.is_empty() {
+        return text.is_empty();
+    }
+
+    match pattern[0] {
+        '*' => {
+            if pattern.get(1) == Some(&'*') {
+                let mut rest = 1;
+                while pattern.get(rest) == Some(&'*') {
+                    rest += 1;
+                }
+                if pattern.get(rest) == Some(&'/') && glob_match_chars(&pattern[rest + 1..], text) {
+                    return true;
+                }
+                for skip in 0..=text.len() {
+                    if glob_match_chars(&pattern[rest..], &text[skip..]) {
+                        return true;
+                    }
+                }
+                false
+            } else {
+                for skip in 0..=text.len() {
+                    if skip > 0 && text[skip - 1] == '/' {
+                        break;
+                    }
+                    if glob_match_chars(&pattern[1..], &text[skip..]) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+        '?' => !text.is_empty() && text[0] != '/' && glob_match_chars(&pattern[1..], &text[1..]),
+        '[' => {
+            let Some(close) = pattern[1..].iter().position(|&c| c == ']') else {
+                return !text.is_empty()
+                    && text[0] == '['
+                    && glob_match_chars(&pattern[1..], &text[1..]);
+            };
+            if text.is_empty() || text[0] == '/' {
+                return false;
+            }
+            let class = &pattern[1..1 + close];
+            char_class_matches(class, text[0])
+                && glob_match_chars(&pattern[1 + close + 1..], &text[1..])
+        }
+        literal => {
+            !text.is_empty() && text[0] == literal && glob_match_chars(&pattern[1..], &text[1..])
+        }
+    }
+}
+
+fn char_class_matches(class: &[char], candidate: char) -> bool {
+    let mut chars = class;
+    let negated = matches!(chars.first(), Some(&'!') | Some(&'^'));
+    if negated {
+        chars = &chars[1..];
+    }
+    let mut matched = false;
+    let mut idx = 0;
+    while idx < chars.len() {
+        if idx + 2 < chars.len() && chars[idx + 1] == '-' {
+            let start = chars[idx];
+            let end = chars[idx + 2];
+            if start <= candidate && candidate <= end {
+                matched = true;
+            }
+            idx += 3;
+        } else {
+            if chars[idx] == candidate {
+                matched = true;
+            }
+            idx += 1;
+        }
+    }
+    if negated {
+        !matched
+    } else {
+        matched
     }
 }
 
@@ -1388,6 +1701,137 @@ mod tests {
         assert!(LfsPointer::parse(content).is_none());
     }
 
+    // --- LFS attribute resolution tests ---
+
+    fn attr_test_item(path: &str, size: u64) -> RepoItem {
+        RepoItem {
+            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+            item_type: "file".to_string(),
+            path: path.to_string(),
+            download_url: Some(format!(
+                "https://raw.githubusercontent.com/o/r/main/{}",
+                path
+            )),
+            url: format!("https://api.github.com/repos/o/r/contents/{}", path),
+            size: Some(size),
+            selected: false,
+            lfs_oid: None,
+            lfs_size: None,
+            lfs_download_url: None,
+        }
+    }
+
+    #[test]
+    fn test_gitattributes_dir() {
+        assert_eq!(gitattributes_dir(".gitattributes"), Some(String::new()));
+        assert_eq!(
+            gitattributes_dir("assets/models/.gitattributes"),
+            Some("assets/models".to_string())
+        );
+        assert_eq!(gitattributes_dir("assets/gitattributes"), None);
+        assert_eq!(gitattributes_dir("assets/.gitattributes.bak"), None);
+    }
+
+    #[test]
+    fn test_parse_lfs_attribute_rules() {
+        let content = "# comment\n\
+            *.psd filter=lfs diff=lfs merge=lfs -text\n\
+            models/** filter=lfs\n\
+            docs/*.md -filter\n\
+            notes.txt diff=lfs\n\
+            [attr]binary -diff -merge -text\n\
+            \"my file.bin\" filter=lfs\n\
+            archive/ filter=lfs\n";
+
+        assert_eq!(
+            parse_lfs_attribute_rules(content),
+            vec![
+                LfsAttributeRule {
+                    pattern: "*.psd".to_string(),
+                    is_lfs: true,
+                },
+                LfsAttributeRule {
+                    pattern: "models/**".to_string(),
+                    is_lfs: true,
+                },
+                LfsAttributeRule {
+                    pattern: "docs/*.md".to_string(),
+                    is_lfs: false,
+                },
+                LfsAttributeRule {
+                    pattern: "my file.bin".to_string(),
+                    is_lfs: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_match_attributes_pattern() {
+        assert!(match_attributes_pattern("*.psd", "art/hero.psd"));
+        assert!(match_attributes_pattern("*.psd", "hero.psd"));
+        assert!(!match_attributes_pattern("*.psd", "art/hero.png"));
+        assert!(match_attributes_pattern("models/**", "models/a/b.bin"));
+        assert!(match_attributes_pattern("models/**", "models/a.bin"));
+        assert!(!match_attributes_pattern("models/*", "models/a/b.bin"));
+        assert!(match_attributes_pattern("/root.bin", "root.bin"));
+        assert!(!match_attributes_pattern("/root.bin", "sub/root.bin"));
+        assert!(match_attributes_pattern("data/*.bin", "data/a.bin"));
+        assert!(!match_attributes_pattern("data/*.bin", "other/data/a.bin"));
+        assert!(match_attributes_pattern(
+            "**/generated/*.bin",
+            "generated/a.bin"
+        ));
+        assert!(match_attributes_pattern(
+            "**/generated/*.bin",
+            "x/y/generated/a.bin"
+        ));
+        assert!(match_attributes_pattern("assets/?.bin", "assets/a.bin"));
+        assert!(!match_attributes_pattern("assets/?.bin", "assets/ab.bin"));
+        assert!(match_attributes_pattern("assets/[ab].bin", "assets/a.bin"));
+        assert!(!match_attributes_pattern(
+            "assets/[!ab].bin",
+            "assets/a.bin"
+        ));
+        assert!(match_attributes_pattern("assets/[!ab].bin", "assets/c.bin"));
+    }
+
+    #[test]
+    fn test_apply_lfs_attribute_rules_marks_small_matching_files() {
+        let mut items = vec![
+            attr_test_item("assets/weights.bin", 130),
+            attr_test_item("assets/large.bin", 4096),
+            attr_test_item("assets/readme.md", 130),
+            attr_test_item("nested/model.bin", 130),
+            attr_test_item(".gitattributes", 40),
+        ];
+        let rule_sets = vec![
+            (
+                "nested".to_string(),
+                parse_lfs_attribute_rules("*.bin -filter\n"),
+            ),
+            (
+                String::new(),
+                parse_lfs_attribute_rules("*.bin filter=lfs\n"),
+            ),
+        ];
+
+        apply_lfs_attribute_rules(&mut items, &rule_sets, "o", "r", "main");
+
+        assert!(items[0].is_lfs());
+        assert_eq!(
+            items[0].actual_download_url().map(String::as_str),
+            Some("https://media.githubusercontent.com/media/o/r/main/assets/weights.bin")
+        );
+        assert_eq!(items[0].actual_size(), Some(130));
+        assert!(!items[1].is_lfs());
+        assert!(items[1].lfs_download_url.is_none());
+        assert!(!items[2].is_lfs());
+        assert!(!items[3].is_lfs());
+        assert!(items[3].lfs_download_url.is_none());
+        assert!(!items[4].is_lfs());
+    }
+
     // --- RepoItem tests ---
 
     fn make_test_item(item_type: &str) -> RepoItem {
@@ -1441,6 +1885,18 @@ mod tests {
         assert_eq!(
             item.actual_download_url().map(|s| s.as_str()),
             Some("https://lfs.example.com/abc123")
+        );
+    }
+
+    #[test]
+    fn test_repo_item_lfs_with_only_download_url() {
+        let mut item = make_test_item("file");
+        item.lfs_download_url = Some("https://media.example.com/file.bin".to_string());
+
+        assert!(item.is_lfs());
+        assert_eq!(
+            item.actual_download_url().map(String::as_str),
+            Some("https://media.example.com/file.bin")
         );
     }
 
